@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging.Console;
 using PhasmoServer;
 using PhasmoServer.Photon;
+using PhasmoServer.Security;
 using PhasmoServer.Services;
 using PhasmoServer.Voice;
 
@@ -29,11 +30,13 @@ try
         k.Limits.MaxConcurrentConnections = 512;
         k.ListenAnyIP(config.Port, l =>
         {
-            l.UsePhoton(k.ApplicationServices.GetRequiredService<PhotonServer>(), k.ApplicationServices.GetRequiredService<VoiceRelay>());
+            l.UsePhoton(k.ApplicationServices.GetRequiredService<Access>(), k.ApplicationServices.GetRequiredService<PhotonServer>(), k.ApplicationServices.GetRequiredService<VoiceRelay>());
             l.UseHttps(config.Certificate);
+            l.UseSecurePhoton(k.ApplicationServices.GetRequiredService<Access>(), k.ApplicationServices.GetRequiredService<PhotonServer>(), k.ApplicationServices.GetRequiredService<VoiceRelay>());
         });
     });
     builder.Services.AddSingleton(config);
+    builder.Services.AddSingleton<Access>();
     builder.Services.AddSingleton<PhotonServer>();
     builder.Services.AddSingleton<VoiceRelay>();
     builder.Services.AddHostedService(s => s.GetRequiredService<VoiceRelay>());
@@ -50,6 +53,19 @@ try
     builder.Services.AddSingleton<IServiceModule, MapsModule>();
 
     var app = builder.Build();
+    var access = app.Services.GetRequiredService<Access>();
+    app.Use(async (http, next) =>
+    {
+        Entry entry = access.Check(http.Request.Headers[Access.Header].ToString(), http.Connection.RemoteIpAddress);
+        if (entry == Entry.Fine) await next(http);
+        else
+        {
+            bool wrong = entry == Entry.WrongPassword;
+            int status = wrong ? 401 : 429;
+            await Results.Json(new { title = wrong ? "WRONG_PASSWORD" : "TOO_MANY_TRIES", status, code = status,
+                detail = wrong ? "The server's password is missing or wrong" : "Too many wrong passwords, try again in a minute" }, statusCode: status).ExecuteAsync(http);
+        }
+    });
     var modules = app.Services.GetServices<IServiceModule>().ToDictionary(m => m.Host);
     // The mod rewrites https://<host>/<path> to https://<this server>/<host>/<path>.
     app.Map("/{host}/{**path}", async (HttpContext http, string host, string? path) =>
@@ -70,8 +86,12 @@ try
     app.Services.GetRequiredService<CloudCodeFiles>(); // copies the default answer files into the data folder
     await app.StartAsync();
     app.Logger.LogInformation("Players connect to: {Address}", config.Address);
+    app.Logger.LogInformation("Server code: {Code}", access.Code);
+    if (access.Open) app.Logger.LogWarning("There is no password: anyone with the address can join and upload maps. Set SERVER_PASSWORD in {File}", config.SettingsFile);
+    else app.Logger.LogInformation("Players also need the password. It is in {File}. Invite: <address>:<port>#<password>.<server code>", config.SettingsFile);
     app.Logger.LogInformation("Server ready");
-    if (ReadyMade.Active) app.Logger.LogInformation("{Screen}", ReadyMade.StartScreen(config));
+    // Written past the log, because the invite has the password in it.
+    if (ReadyMade.Active) Console.WriteLine(ReadyMade.StartScreen(config, access));
     await app.WaitForShutdownAsync();
 }
 catch (Exception ex) when (ReadyMade.Active)

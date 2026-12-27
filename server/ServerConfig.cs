@@ -1,13 +1,13 @@
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using PhasmoServer.Security;
 
 namespace PhasmoServer;
 
 /// <summary>
-/// Port and HTTPS certificate. The certificate is created on first start and kept in the data folder. There is no access
-/// key: anyone with the mod and the address can play.
+/// Port and HTTPS certificate. The certificate is created on first start and kept in the data folder.
 /// Everything runs on one port number: SERVER_PORT (set by Pelican), or 16311. TCP for everything, UDP for voice chat.
-/// The ready-made programs also read settings.txt (the environment variables win) and keep their data next to themselves.
+/// The settings are in .env (see EnvFile). The ready-made programs keep it and their data next to themselves.
 /// </summary>
 public sealed class ServerConfig
 {
@@ -19,6 +19,11 @@ public sealed class ServerConfig
     /// <summary>The address friends elsewhere use, without the port. Null when nobody filled it in.</summary>
     public string? PublicAddress { get; }
 
+    /// <summary>What players need to join, or null: then anyone can.</summary>
+    public string? Password { get; }
+
+    public string SettingsFile { get; }
+
     /// <summary>What players type into the mod: address:port.</summary>
     public string Address => $"{PublicAddress ?? "<address>"}:{Port}";
 
@@ -27,12 +32,6 @@ public sealed class ServerConfig
 
     public ServerConfig()
     {
-        (int? Port, string? Address) settings = ReadyMade.Active ? ReadyMade.Settings() : default;
-
-        string port = Text("SERVER_PORT") ?? settings.Port?.ToString() ?? "16311";
-        Port = int.TryParse(port, out int number) && number is > 0 and < 65536 ? number : throw new StartException($"SERVER_PORT is not a port: {port}");
-        PublicAddress = Text("PUBLIC_ADDRESS") ?? settings.Address;
-
         DataDir = Environment.GetEnvironmentVariable("DATA_DIR") ?? (ReadyMade.Active ? Path.Combine(ReadyMade.Folder, "data") : "data");
         if (ReadyMade.Active) CheckWritable(DataDir);
         Directory.CreateDirectory(DataDir);
@@ -40,7 +39,17 @@ public sealed class ServerConfig
             ?? Path.Combine(ReadyMade.Active ? DataDir : AppContext.BaseDirectory, "remote-config.json");
 
         string certFile = Path.Combine(DataDir, "server.pfx");
-        if (!File.Exists(certFile)) WritePrivate(certFile, CreateCertificate());
+        Dictionary<string, string>? old = ReadyMade.Active ? ReadyMade.OldSettings() : null;
+        EnvFile env = EnvFile.Open(ReadyMade.Active ? ReadyMade.Folder : DataDir, DataDir, File.Exists(certFile) || old != null, old);
+        SettingsFile = Path.GetFullPath(env.Path);
+
+        string port = env[EnvFile.Port] ?? "16311";
+        Port = int.TryParse(port, out int number) && number is > 0 and < 65536 ? number : throw new StartException($"SERVER_PORT must be a number from 1 to 65535, not {port}");
+        PublicAddress = env[EnvFile.Address] is { } address ? HostOf(address) : null;
+        Password = env[EnvFile.Password];
+        if (Password != null && Access.Problem(Password) is { } problem) throw new StartException(problem);
+
+        if (!File.Exists(certFile)) EnvFile.WritePrivate(certFile, CreateCertificate());
         Certificate = X509CertificateLoader.LoadPkcs12FromFile(certFile, null);
     }
 
@@ -58,13 +67,14 @@ public sealed class ServerConfig
         }
     }
 
-    private static string? Text(string name) => Environment.GetEnvironmentVariable(name) is { } v && v.Trim() != "" ? v.Trim() : null;
-
-    private static void WritePrivate(string path, byte[] content)
+    private static string HostOf(string address) => Uri.CheckHostName(address) switch
     {
-        File.WriteAllBytes(path, content);
-        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-    }
+        UriHostNameType.Dns or UriHostNameType.IPv4 => address,
+        UriHostNameType.IPv6 => $"[{address.Trim('[', ']')}]",
+        // Only shown to the owner, so a server that already ran with something else goes on.
+        _ when !ReadyMade.Active => address,
+        _ => throw new StartException("PUBLIC_ADDRESS must be only an IP or domain name, without http:// and without a port, for example play.example.com")
+    };
 
     private static byte[] CreateCertificate()
     {

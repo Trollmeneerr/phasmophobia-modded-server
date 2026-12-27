@@ -7,7 +7,7 @@ using PhasmoServer.Voice;
 namespace PhasmoServer.Photon;
 
 /// <summary>One client connection: TCP framing, pings, encryption, and dispatch to the role handler.</summary>
-public sealed class PhotonPeer(ConnectionContext connection, PhotonServer server, ILogger log)
+public sealed class PhotonPeer(ConnectionContext connection, PhotonServer server, ILogger log, bool secure)
 {
     private const int MaxFrame = 1024 * 1024;
     private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(60);
@@ -22,6 +22,8 @@ public sealed class PhotonPeer(ConnectionContext connection, PhotonServer server
     public Actor? Actor { get; set; }
     public string? Lobby { get; set; }
     public VoiceSession? Voice { get; set; }
+    /// <summary>True when this connection is inside TLS, so it can carry a key for the voice.</summary>
+    public bool Secure => secure;
     public string Remote { get; } = connection.RemoteEndPoint?.ToString() ?? "?";
 
     public async Task RunAsync()

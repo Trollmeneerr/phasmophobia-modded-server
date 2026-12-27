@@ -1,3 +1,9 @@
 server/bin/
 server/obj/
 dist/
+data/
+# Settings with a password in them, and the server's private key. Only the example may be shared.
+.env
+.env.*
+!.env.example
+*.pfx

@@ -21,13 +21,13 @@ public sealed class PhotonServer(ServerConfig config, VoiceRelay voice, ILogger<
     private readonly ConcurrentDictionary<PhotonPeer, byte> _masterPeers = new();
     private int _connections;
 
-    public async Task Serve(ConnectionContext connection)
+    public async Task Serve(ConnectionContext connection, bool secure)
     {
         if (Interlocked.Increment(ref _connections) <= MaxConnections)
         {
             try
             {
-                await new PhotonPeer(connection, this, log).RunAsync();
+                await new PhotonPeer(connection, this, log, secure).RunAsync();
             }
             catch (Exception ex)
             {
@@ -256,7 +256,7 @@ public sealed class PhotonServer(ServerConfig config, VoiceRelay voice, ILogger<
                     peer.Respond(op);
                     break;
                 case 253 when Gp.AsInt(op.Get(244)) == VoiceRelay.EventCode: // only for the server, never for players
-                    server.OpenVoice(peer);
+                    server.OpenVoice(peer, Gp.AsBytes(op.Get(245)));
                     break;
                 case 253:
                     peer.Room!.RaiseEvent(peer.Actor!, op);
@@ -327,7 +327,7 @@ public sealed class PhotonServer(ServerConfig config, VoiceRelay voice, ILogger<
         }
     }
 
-    private void OpenVoice(PhotonPeer peer) => voice.Open(peer);
+    private void OpenVoice(PhotonPeer peer, byte[]? asked) => voice.Open(peer, asked is [var version, ..] ? version : 0);
 
     private void CloseVoice(PhotonPeer peer) => voice.Close(peer);
 

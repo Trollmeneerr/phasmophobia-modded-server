@@ -6,11 +6,12 @@
 		<RootNamespace>PhasmoServer</RootNamespace>
 		<InvariantGlobalization>true</InvariantGlobalization>
 		<!-- The server's version, shown at start. Only set it here. -->
-		<Version>0.9.1-beta</Version>
+		<Version>0.9.2-beta</Version>
 		<IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
 	</PropertyGroup>
 	<ItemGroup>
 		<EmbeddedResource Include="Services/name-forms.txt" LogicalName="name-forms.txt" />
+		<EmbeddedResource Include="../.env.example" LogicalName="env-example" />
 	</ItemGroup>
 
 	<!-- Docker and Pelican: the default files lie next to the program. -->

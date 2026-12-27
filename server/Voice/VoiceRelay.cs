@@ -23,6 +23,12 @@ namespace PhasmoServer.Voice;
 ///   hello  server to mod   2, stamp (4)
 ///   voice  mod to server   3, channel (1), sequence (2), sound
 ///   voice  server to mod   3, channel (1), sequence (2), actor (4), sound
+/// Version 2 is for mods that play through TLS. They get a key with their token, and every packet is encrypted with it
+/// (see VoiceSeal). The server opens a packet and seals it again for each listener, so it can still hear the sound:
+///   hello  mod to server   5, token (16), counter (8), [stamp (4)], tag (16)
+///   hello  server to mod   6, counter (8), [stamp (4)], tag (16)
+///   voice  mod to server   7, counter (8), [channel (1), sequence (2), sound], tag (16)
+///   voice  server to mod   8, counter (8), [channel (1), sequence (2), actor (4), sound], tag (16)
 /// Over TCP the connection starts with the byte 0xFC, and every packet has its length (2) in front.
 /// </summary>
 public sealed class VoiceRelay(ServerConfig config, ILogger<VoiceRelay> log) : BackgroundService
@@ -30,9 +36,10 @@ public sealed class VoiceRelay(ServerConfig config, ILogger<VoiceRelay> log) : B
     public const byte EventCode = 152, FirstTcpByte = 0xFC;
     public const int MaxSound = 320;
 
-    private const byte Hello = 1, HelloReply = 2, Voice = 3, Version = 1;
+    private const byte Hello = 1, HelloReply = 2, Voice = 3, Version = 1, SealedVersion = 2;
     private const int TokenSize = 16, HelloSize = 1 + TokenSize + 4, VoiceHead = 4, RelayHead = 8;
-    private const int MaxPacket = VoiceHead + MaxSound;
+    private const int SealedHelloSize = 1 + TokenSize + VoiceSeal.Extra + 4;
+    private const int MaxPacket = VoiceHead + MaxSound + VoiceSeal.Extra;
     private const double PacketsPerSecond = 75, Burst = 50; // a talking player sends 50 per second
     private const int TcpBacklog = 50, MaxWaitingTcp = 32;
     private static readonly TimeSpan TcpIdle = TimeSpan.FromSeconds(30);
@@ -47,16 +54,18 @@ public sealed class VoiceRelay(ServerConfig config, ILogger<VoiceRelay> log) : B
     // ---- who takes part ----
 
     /// <summary>A player's mod asks for voice. Asking again gives a new token and ends the old one.</summary>
-    public void Open(PhotonPeer peer)
+    /// <param name="version">What the mod asks for. Without TLS a key would be readable, so then there is only version 1.</param>
+    public void Open(PhotonPeer peer, int version)
     {
         if (peer.Room is not { } room || peer.Actor is not { } actor) return;
         Close(peer);
         var token = new Guid(RandomNumberGenerator.GetBytes(TokenSize));
-        var session = new VoiceSession(token, room, actor.Number, Burst);
+        byte[]? key = peer.Secure && version >= SealedVersion ? RandomNumberGenerator.GetBytes(VoiceSeal.KeySize) : null;
+        var session = new VoiceSession(token, room, actor.Number, Burst, key == null ? null : new VoiceSeal(key));
         lock (_change) _rooms[room] = [.. _rooms.GetValueOrDefault(room) ?? [], session];
         _tokens[token] = session;
         peer.Voice = session;
-        byte[] answer = [Version, .. token.ToByteArray()];
+        byte[] answer = key == null ? [Version, .. token.ToByteArray()] : [SealedVersion, .. token.ToByteArray(), .. key];
         peer.SendEvent(EventCode, new() { [254] = Gp.Int(actor.Number), [245] = Gp.Bytes(answer) });
     }
 
@@ -99,21 +108,43 @@ public sealed class VoiceRelay(ServerConfig config, ILogger<VoiceRelay> log) : B
         log.LogInformation("Voice: player {Actor} in room {Room} connected over {Way}", session.Actor, session.Room.Name, tcp != null ? "TCP" : "UDP");
     }
 
-    private VoiceSession? Find(ReadOnlySpan<byte> packet) =>
-        packet.Length == HelloSize && packet[0] == Hello ? _tokens.GetValueOrDefault(new Guid(packet.Slice(1, TokenSize))) : null;
-
-    private static void WriteReply(ReadOnlySpan<byte> hello, Span<byte> reply)
+    /// <summary>The player who says hello, with the answer. Null for anything else, and for a sealed hello that was changed or repeated.</summary>
+    private VoiceSession? Greet(ReadOnlySpan<byte> packet, out byte[] reply)
     {
-        reply[0] = HelloReply;
-        hello.Slice(1 + TokenSize, 4).CopyTo(reply[1..]);
+        reply = [];
+        if (packet.Length is not (HelloSize or SealedHelloSize) || packet[0] is not (Hello or VoiceSeal.Hello)) return null;
+        if (_tokens.GetValueOrDefault(new Guid(packet.Slice(1, TokenSize))) is not { } session) return null;
+        Span<byte> stamp = stackalloc byte[4];
+        if (session.Seal is { } seal)
+        {
+            if (packet[0] != VoiceSeal.Hello || !seal.Open(packet, 1 + TokenSize, stamp)) return null;
+            reply = new byte[1 + VoiceSeal.Extra + 4];
+            reply[0] = VoiceSeal.HelloReply;
+            seal.Close(reply, 1, stamp);
+        }
+        else
+        {
+            if (packet[0] != Hello) return null;
+            reply = [HelloReply, .. packet.Slice(1 + TokenSize, 4)];
+        }
+        return session;
     }
 
     // ---- sound ----
 
     /// <summary>Sends one voice packet to everyone else in the room. Packets that are too big or too many are dropped.</summary>
-    private void Relay(VoiceSession from, ReadOnlySpan<byte> packet)
+    private void Relay(VoiceSession from, scoped ReadOnlySpan<byte> packet)
     {
-        if (packet.Length is < VoiceHead or > MaxPacket || packet[0] != Voice || packet[1] > 1 || !from.Allow(PacketsPerSecond, Burst)) return;
+        if (!from.Allow(PacketsPerSecond, Burst)) return;
+        Span<byte> opened = stackalloc byte[VoiceHead + MaxSound];
+        if (from.Seal is { } sealing)
+        {
+            int size = packet.Length - 1 - VoiceSeal.Extra;
+            if (packet[0] != VoiceSeal.Voice || size is < VoiceHead - 1 or > VoiceHead - 1 + MaxSound || !sealing.Open(packet, 1, opened.Slice(1, size))) return;
+            opened[0] = Voice;
+            packet = opened[..(1 + size)];
+        }
+        if (packet.Length is < VoiceHead or > VoiceHead + MaxSound || packet[0] != Voice || packet[1] > 1) return;
         if (!_rooms.TryGetValue(from.Room, out VoiceSession[]? room)) return;
 
         Span<byte> relayed = stackalloc byte[RelayHead + MaxSound];
@@ -122,10 +153,20 @@ public sealed class VoiceRelay(ServerConfig config, ILogger<VoiceRelay> log) : B
         packet[VoiceHead..].CopyTo(relayed[RelayHead..]);
         relayed = relayed[..(packet.Length + RelayHead - VoiceHead)];
 
-        byte[]? shared = null; // one copy for all TCP players
+        byte[]? shared = null; // one copy for all TCP players without a key
+        Span<byte> closed = stackalloc byte[relayed.Length + VoiceSeal.Extra];
         foreach (VoiceSession to in room)
         {
             if (to == from) continue;
+            if (to.Seal is { } seal)
+            {
+                if (to.Tcp == null && to.Address == null) continue;
+                closed[0] = VoiceSeal.Relayed;
+                seal.Close(closed, 1, relayed[1..]);
+                if (to.Tcp is { } own) own.Writer.TryWrite(closed.ToArray());
+                else if (to.Address is { } place) SendUdp(closed, place);
+                continue;
+            }
             if (to.Tcp is { } tcp) tcp.Writer.TryWrite(shared ??= relayed.ToArray());
             else if (to.Address is { } address) SendUdp(relayed, address);
         }
@@ -159,21 +200,19 @@ public sealed class VoiceRelay(ServerConfig config, ILogger<VoiceRelay> log) : B
 
         using Socket udp = _udp;
         var buffer = new byte[2048];
-        var reply = new byte[5];
         var from = new SocketAddress(udp.AddressFamily);
         while (!stop.IsCancellationRequested)
         {
             try
             {
                 int size = await udp.ReceiveFromAsync(buffer, SocketFlags.None, from, stop);
-                if (_addresses.TryGetValue(from, out VoiceSession? known) && size > 0 && buffer[0] == Voice)
+                if (_addresses.TryGetValue(from, out VoiceSession? known) && size > 0 && buffer[0] is (Voice or VoiceSeal.Voice))
                 {
                     Relay(known, buffer.AsSpan(0, size));
                 }
-                else if (Find(buffer.AsSpan(0, size)) is { } session)
+                else if (Greet(buffer.AsSpan(0, size), out byte[] reply) is { } session)
                 {
                     Bind(session, from, null);
-                    WriteReply(buffer.AsSpan(0, size), reply);
                     SendUdp(reply, from);
                 }
             }
@@ -232,14 +271,12 @@ public sealed class VoiceRelay(ServerConfig config, ILogger<VoiceRelay> log) : B
                 if (size is 0 or > MaxPacket) return;
                 await stream.ReadExactlyAsync(buffer.AsMemory(0, size), timeout.Token);
 
-                if (buffer[0] == Hello)
+                if (buffer[0] is Hello or VoiceSeal.Hello)
                 {
-                    if (Find(buffer.AsSpan(0, size)) is not { } found || session != null && session != found) return;
+                    if (Greet(buffer.AsSpan(0, size), out byte[] reply) is not { } found || session != null && session != found) return;
                     if (session == null) Interlocked.Decrement(ref _waitingTcp);
                     session = found;
                     Bind(session, null, outgoing);
-                    var reply = new byte[5];
-                    WriteReply(buffer.AsSpan(0, size), reply);
                     outgoing.Writer.TryWrite(reply);
                 }
                 else if (session?.Tcp == outgoing)
@@ -294,7 +331,7 @@ public sealed class VoiceRelay(ServerConfig config, ILogger<VoiceRelay> log) : B
 }
 
 /// <summary>One player's voice in one room.</summary>
-public sealed class VoiceSession(Guid token, Room room, int actor, double burst)
+public sealed class VoiceSession(Guid token, Room room, int actor, double burst, VoiceSeal? seal)
 {
     private double _allowance = burst;
     private long _last = Environment.TickCount64;
@@ -302,6 +339,9 @@ public sealed class VoiceSession(Guid token, Room room, int actor, double burst)
     public Guid Token => token;
     public Room Room => room;
     public int Actor => actor;
+
+    /// <summary>Null for a mod from before 0.9.2, whose voice isn't encrypted.</summary>
+    public VoiceSeal? Seal => seal;
 
     // Changed under the relay's lock; read without it.
     public volatile SocketAddress? Address;

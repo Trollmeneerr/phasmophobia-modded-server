@@ -71,10 +71,10 @@ Done. Leave the terminal open while you play; press `Ctrl+C` to stop the server.
 
 ## Let friends join
 
-Everyone types the server's address in the launcher: click **Change** next to **Server**. The server window shows the
-addresses.
+The server window shows an **invite** for everyone. Copy the whole line and send it to your friends. They click **Change**
+next to **Server** in the launcher, paste it and click **Save**. The password is already in it.
 
-| Who | Address |
+| Who | Invite that starts with |
 |---|---|
 | You, on the PC with the server | `127.0.0.1:16311` |
 | Friends in the same house | the server PC's local address, such as `192.168.1.20:16311` |
@@ -84,27 +84,45 @@ For **friends somewhere else**, do this once:
 
 1. Open your router's settings and find **port forwarding**.
 2. Forward port **16311**, both **TCP and UDP**, to the server PC's local address.
-3. Look up your public address in the router (often called "WAN IP") and send it to your friends with `:16311` behind it.
+3. Look up your public address in the router (often called "WAN IP") and put it in `.env` behind `PUBLIC_ADDRESS=`. After a restart it is in
+   the invite.
 
 Everyone needs the same game version and the same mods, and has to own the game on Steam.
 
-> There is no password. Anyone with the address can join and upload maps, so only share it with people you trust.
+> Anyone with the invite can join and upload maps, so only give it to people you trust. To keep somebody out, change the
+> password and send everyone else the new invite.
+
+### What is protected
+
+- Everything between the players and the server is encrypted, voice too. The server passes voice on, so the person who runs
+  it could listen in.
+- An invite looks like `address:16311#password.code`. With the code, the mods know your real server from a fake one. Without
+  it, they remember the first server they reach.
+- If you delete `server.pfx`, the code changes and everyone needs a new invite.
 
 ## Problems
 
 | Problem | Try this |
 |---|---|
-| "Port 16311 is already in use" | The server is probably already running. Close it, or choose another port in `settings.txt` |
+| "Port 16311 is already in use" | The server is probably already running. Close it, or choose another port in `.env` |
 | "Can't write in the server's folder" | Move it to a folder of your own, not Program Files |
 | Friends at home can't join | Allow port 16311, TCP and UDP, in the server PC's firewall. On Linux with ufw: `sudo ufw allow 16311` |
 | Friends somewhere else can't join | Check the port forwarding, and if your public address changed. Still nothing? Ask your internet provider if you have a public address of your own |
+| "Wrong password" | Copy the whole invite again, also the part after `#` |
+| "Another server" | Did the host reinstall the server or delete `server.pfx`? Ask for the new invite. If not, don't connect |
+| "The server needs an update" | The host has to install the newest server |
 | No voice chat | Check that **UDP** is forwarded too |
 
 ## Settings and updates
 
-- **Settings:** `settings.txt`, next to the program after the first start. Restart the server after a change.
-- **Update:** stop the server and replace only the program. Keep the `data` folder and `settings.txt`: they have your
-  maps, badges and settings.
+- **Settings:** the password, address and port are in `.env`, next to the program after the first start. Open it with Notepad
+  and restart the server after a change. On Linux, files that start with a dot are hidden: `nano .env` opens it.
+- **Never share `.env` or the `data` folder.** They hold your password and the server's private key.
+  [`.env.example`](.env.example) shows what can be in it.
+- **Update:** stop the server and replace only the program. Keep the `data` folder and `.env`: they have your maps,
+  badges and settings.
+- **From 0.9.1:** your port and address move from `settings.txt` to `.env` by themselves. There is no password until you fill one
+  in behind `SERVER_PASSWORD=`. First let everyone update their mods: older ones can't join a server with a password.
 
 ## Docker and Pelican
 
@@ -115,7 +133,11 @@ docker build -t phasmo-server .
 docker run -d -p 16311:16311 -p 16311:16311/udp -e PUBLIC_ADDRESS=your.domain -v phasmo-data:/data phasmo-server
 ```
 
+The server makes a `.env` with a random password in its data folder: `docker exec` and `cat /data/.env` show it. Or give your own
+with `-e SERVER_PASSWORD=...` or `--env-file .env`. The log shows the server code, for the invite `address:port#password.code`.
+
 For Pelican, import `egg-phasmophobia.json` under **Admin > Eggs > Import** and give the server one port, open for TCP and UDP.
+The password is in `.env`, under **Files**.
 
 ## Build it yourself
 
