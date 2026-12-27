@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+	<PropertyGroup>
+		<TargetFramework>net10.0</TargetFramework>
+		<Nullable>enable</Nullable>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<RootNamespace>PhasmoServer</RootNamespace>
+		<InvariantGlobalization>true</InvariantGlobalization>
+		<!-- The server's version, shown at start. Only set it here. -->
+		<Version>0.9.1-beta</Version>
+		<IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+	</PropertyGroup>
+	<ItemGroup>
+		<EmbeddedResource Include="Services/name-forms.txt" LogicalName="name-forms.txt" />
+	</ItemGroup>
+
+	<!-- Docker and Pelican: the default files lie next to the program. -->
+	<ItemGroup Condition="'$(ReadyMade)' != 'true'">
+		<!-- Default answers, copied into the data folder on first start (see CloudCodeFiles). -->
+		<None Include="Defaults/**" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+	</ItemGroup>
+
+	<!-- The ready-made programs (build.cmd): one file that needs no .NET, with the default files inside. -->
+	<PropertyGroup Condition="'$(ReadyMade)' == 'true'">
+		<DefineConstants>$(DefineConstants);READY_MADE</DefineConstants>
+		<SelfContained>true</SelfContained>
+		<PublishSingleFile>true</PublishSingleFile>
+		<!-- Not compressed: virus scanners can look inside, and Windows Defender took the compressed Linux program for a virus.
+		     The zip to download is compressed anyway. -->
+		<EnableCompressionInSingleFile>false</EnableCompressionInSingleFile>
+		<DebugType>none</DebugType>
+		<DebugSymbols>false</DebugSymbols>
+		<PathMap>$(MSBuildProjectDirectory)=/src</PathMap>
+		<IsTransformWebConfigDisabled>true</IsTransformWebConfigDisabled>
+		<StaticWebAssetsEnabled>false</StaticWebAssetsEnabled>
+		<!-- No IIS module next to the program. -->
+		<PublishIISAssets>false</PublishIISAssets>
+	</PropertyGroup>
+	<ItemGroup Condition="'$(ReadyMade)' == 'true'">
+		<Content Remove="Defaults/**" />
+		<EmbeddedResource Include="Defaults/**" LogicalName="defaults/%(RecursiveDir)%(Filename)%(Extension)" />
+		<EmbeddedResource Include="../remote-config.json" LogicalName="remote-config.json" />
+	</ItemGroup>
+	<!-- The web server's IIS module isn't used: leave it out, so the program is one file. -->
+	<Target Name="NoIisModule" AfterTargets="ComputeResolvedFilesToPublishList" Condition="'$(ReadyMade)' == 'true'">
+		<ItemGroup>
+			<ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Filename)' == 'aspnetcorev2_inprocess'" />
+		</ItemGroup>
+	</Target>
+</Project>

@@ -1,0 +1,82 @@
+using Microsoft.Extensions.Logging.Console;
+using PhasmoServer;
+using PhasmoServer.Photon;
+using PhasmoServer.Services;
+using PhasmoServer.Voice;
+
+int? port = null;
+try
+{
+    var config = new ServerConfig();
+    port = config.Port;
+    if (ReadyMade.Active) ReadyMade.CheckPortFree(config.Port);
+    // The ready-made program may be started from any folder, so nothing is read from the current one.
+    var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = args, ContentRootPath = ReadyMade.Active ? ReadyMade.Folder : null });
+    builder.Logging.AddFilter("Microsoft", LogLevel.Warning);
+    if (ReadyMade.Active)
+    {
+        // Errors at start are told in plain words below.
+        builder.Logging.AddFilter("Microsoft.Extensions.Hosting", LogLevel.None);
+        builder.Logging.AddFilter("Microsoft.AspNetCore.Server.Kestrel", LogLevel.Critical);
+        builder.Logging.AddConsole(o => o.FormatterName = "plain").AddConsoleFormatter<PlainLog, ConsoleFormatterOptions>();
+        // Ctrl+C shouldn't wait long for players who are still connected.
+        builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(3));
+    }
+    builder.WebHost.UseKestrelHttpsConfiguration();
+    builder.WebHost.ConfigureKestrel(k =>
+    {
+        k.Limits.MaxRequestBodySize = 8 * 1024 * 1024;
+        k.Limits.MaxConcurrentConnections = 512;
+        k.ListenAnyIP(config.Port, l =>
+        {
+            l.UsePhoton(k.ApplicationServices.GetRequiredService<PhotonServer>(), k.ApplicationServices.GetRequiredService<VoiceRelay>());
+            l.UseHttps(config.Certificate);
+        });
+    });
+    builder.Services.AddSingleton(config);
+    builder.Services.AddSingleton<PhotonServer>();
+    builder.Services.AddSingleton<VoiceRelay>();
+    builder.Services.AddHostedService(s => s.GetRequiredService<VoiceRelay>());
+    builder.Services.AddSingleton<BadgeStore>();
+    builder.Services.AddSingleton<CloudCodeFiles>();
+    builder.Services.AddSingleton<MapStore>();
+
+    // One module per online service the game uses. To support another call, add or extend a module.
+    builder.Services.AddSingleton<IServiceModule, AuthModule>();
+    builder.Services.AddSingleton<IServiceModule, PlayerNamesModule>();
+    builder.Services.AddSingleton<IServiceModule, RemoteConfigModule>();
+    builder.Services.AddSingleton<IServiceModule, CloudCodeModule>();
+    builder.Services.AddSingleton<IServiceModule, LeaderboardsModule>();
+    builder.Services.AddSingleton<IServiceModule, MapsModule>();
+
+    var app = builder.Build();
+    var modules = app.Services.GetServices<IServiceModule>().ToDictionary(m => m.Host);
+    // The mod rewrites https://<host>/<path> to https://<this server>/<host>/<path>.
+    app.Map("/{host}/{**path}", async (HttpContext http, string host, string? path) =>
+    {
+        var call = new ServiceCall(http, http.Request.Method, "/" + path);
+        IResult? result = modules.TryGetValue(host, out var module) ? await module.Handle(call) : null;
+        if (result != null)
+        {
+            if (!module!.LogsItself) app.Logger.LogInformation("{Method} {Host}{Path}", call.Method, host, call.Path);
+            return result;
+        }
+        app.Logger.LogWarning("UNHANDLED {Method} {Host}{Path}", call.Method, host, call.Path);
+        return Results.Json(new { title = "NOT_FOUND", detail = "Not available on this private server", status = 404, code = 54 }, statusCode: 404);
+    });
+
+    app.Logger.LogInformation("Phasmophobia Private Server {Version}", ReadyMade.Version);
+    RemoteConfigModule.CreateFile(config);
+    app.Services.GetRequiredService<CloudCodeFiles>(); // copies the default answer files into the data folder
+    await app.StartAsync();
+    app.Logger.LogInformation("Players connect to: {Address}", config.Address);
+    app.Logger.LogInformation("Server ready");
+    if (ReadyMade.Active) app.Logger.LogInformation("{Screen}", ReadyMade.StartScreen(config));
+    await app.WaitForShutdownAsync();
+}
+catch (Exception ex) when (ReadyMade.Active)
+{
+    ReadyMade.ShowError(ex, port);
+    ReadyMade.WaitForKey();
+    Environment.ExitCode = 1;
+}
