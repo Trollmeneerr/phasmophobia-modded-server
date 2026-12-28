@@ -11,10 +11,17 @@ namespace PhasmoServer.Services;
 /// </summary>
 public sealed class MapsModule(MapStore maps, ILogger<MapsModule> log) : IServiceModule
 {
-    private const int MostUploads = 60;
+    /// <summary>In ten minutes. A map can come with three pictures.</summary>
+    private const int MostUploads = 60, MostPictures = 3 * MostUploads;
     private static readonly TimeSpan Window = TimeSpan.FromMinutes(10);
-    private readonly Queue<long> _uploads = [];
-    private bool _toldFull;
+    private readonly Limit _uploads = new(MostUploads), _pictures = new(MostPictures);
+
+    private sealed class Limit(int most)
+    {
+        public readonly int Most = most;
+        public readonly Queue<long> Times = [];
+        public bool Told;
+    }
 
     public string Host => "maps";
 
@@ -23,9 +30,10 @@ public sealed class MapsModule(MapStore maps, ILogger<MapsModule> log) : IServic
 
     public async Task<IResult?> Handle(ServiceCall call)
     {
-        const string files = "/v1/files/";
+        const string files = "/v1/files/", pictures = "/v1/pictures/";
         if (call.Method == "GET" && call.Path == "/v1/list") return List(call.Http);
         if (call.Method == "GET" && call.Path == "/v1/mine") return Mine(call.Http);
+        if (call.Path.StartsWith(pictures, StringComparison.Ordinal)) return await Picture(call, call.Path[pictures.Length..].Split('/'));
         if (!call.Path.StartsWith(files, StringComparison.Ordinal)) return NotFound("Not available on this private server");
         string? hash = Hex(call.Path[files.Length..]);
         return call.Method switch
@@ -67,10 +75,10 @@ public sealed class MapsModule(MapStore maps, ILogger<MapsModule> log) : IServic
     {
         if (Owner(http) is not { } owner) return NoKey();
         if (hash == null) return Error(400, "INVALID_MAP", "This is not the address of a map");
-        if (!MayUpload()) return Error(429, "TOO_MANY_UPLOADS", "Too many maps were uploaded just now, try again in a few minutes");
+        if (!MayUpload(_uploads, "uploads")) return Error(429, "TOO_MANY_UPLOADS", "Too many maps were uploaded just now, try again in a few minutes");
         try
         {
-            if (await ReadBody(http) is not { } file) return Refused(413, "MAP_TOO_BIG", "The map is too big for the server");
+            if (await ReadBody(http, PhasmapFile.MaxPacked) is not { } file) return Refused(413, "MAP_TOO_BIG", "The map is too big for the server");
             MapFacts facts = PhasmapFile.Read(file);
             if (facts.Hash != hash) return Refused(400, "INVALID_MAP", "The map is not the one that was announced");
             string? replaces = Hex(http.Request.Headers["X-Map-Replaces"].ToString());
@@ -109,31 +117,97 @@ public sealed class MapsModule(MapStore maps, ILogger<MapsModule> log) : IServic
         };
     }
 
+    // ── Pictures ─────────────────────────────────────────────────────────────
+
+    /// <param name="address">What comes after /v1/pictures/: the hash of the map, and which picture.</param>
+    private async Task<IResult> Picture(ServiceCall call, string[] address)
+    {
+        bool change = call.Method is "PUT" or "DELETE";
+        if (!change && call.Method != "GET") return NotFound("Not available on this private server");
+        string? owner = Owner(call.Http);
+        if (change && owner == null) return NoKey();
+        // Only what is in the store's own list of kinds goes on, never the text of the address itself.
+        if (address.Length != 2 || Hex(address[0]) is not { } hash || MapStore.Kinds.FirstOrDefault(k => k == address[1]) is not { } kind) return NotFound("This picture is not on the server");
+        return call.Method switch
+        {
+            "GET" => await SendPicture(call.Http, hash, kind),
+            "PUT" => await TakePicture(call.Http, hash, kind, owner!),
+            _ => await maps.RemovePicture(hash, kind, owner!) switch
+            {
+                PictureResult.Done => Results.StatusCode(204),
+                PictureResult.NotYours => NotYourPictures(),
+                PictureResult.NotThere => NotFound("This picture is not on the server"),
+                _ => Error(500, "NOT_REMOVED", "The server could not remove the picture")
+            }
+        };
+    }
+
+    private async Task<IResult> SendPicture(HttpContext http, string hash, string kind)
+    {
+        if (maps.PictureTag(hash, kind) is not { } tag) return NotFound("This picture is not on the server");
+        var etag = new EntityTagHeaderValue($"\"{tag}\"");
+        bool same = http.Request.GetTypedHeaders().IfNoneMatch.Any(t => t.Compare(etag, false));
+        byte[]? file = same ? null : await maps.ReadPicture(hash, kind, tag);
+        if (!same && file == null) return NotFound("This picture is not on the server"); // just removed or replaced
+        http.Response.Headers.ETag = etag.ToString();
+        http.Response.Headers.CacheControl = "no-cache";
+        return same ? Results.StatusCode(304) : Results.Bytes(file!, "image/jpeg");
+    }
+
+    private async Task<IResult> TakePicture(HttpContext http, string hash, string kind, string owner)
+    {
+        switch (maps.MayChange(hash, owner)) // before anything is read
+        {
+            case PictureResult.NotThere: return NotFound("This map is not on the server");
+            case PictureResult.NotYours: return NotYourPictures();
+        }
+        if (!MayUpload(_pictures, "pictures")) return Error(429, "TOO_MANY_UPLOADS", "Too many pictures were uploaded just now, try again in a few minutes");
+        try
+        {
+            if (await ReadBody(http, MapStore.MaxPicture) is not { } jpg) return Refused(413, "PICTURE_TOO_BIG", "The picture is too big for the server");
+            if (JpegFile.Problem(jpg) is { } problem) return Refused(400, "INVALID_PICTURE", problem);
+            return await maps.SetPicture(hash, kind, jpg, owner) switch
+            {
+                PictureResult.Done => Results.Json(new { hash, picture = MapStore.TagOf(jpg) }),
+                PictureResult.NotYours => NotYourPictures(),
+                PictureResult.NotThere => NotFound("This map is not on the server"),
+                PictureResult.Full => Refused(507, "SERVER_FULL", "The server has no room for more pictures"),
+                _ => Refused(500, "NOT_SAVED", "The server could not save the picture")
+            };
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException) // the player's connection ended halfway
+        {
+            return Error(400, "INVALID_PICTURE", "The picture did not arrive completely");
+        }
+    }
+
+    private static IResult NotYourPictures() => Error(403, "NOT_YOURS", "Only the player who uploaded this map can change its pictures");
+
     /// <summary>One limit for everybody together: behind a proxy all players can seem to come from one address.</summary>
-    private bool MayUpload()
+    private bool MayUpload(Limit limit, string what)
     {
         long now = Environment.TickCount64;
-        lock (_uploads)
+        lock (limit)
         {
-            while (_uploads.TryPeek(out long first) && now - first >= Window.TotalMilliseconds) _uploads.Dequeue();
-            bool free = _uploads.Count < MostUploads;
-            if (free) _uploads.Enqueue(now);
-            else if (!_toldFull) log.LogWarning("Custom maps: more than {Most} uploads in {Minutes} minutes, refusing more for now", MostUploads, Window.TotalMinutes);
-            _toldFull = !free;
+            while (limit.Times.TryPeek(out long first) && now - first >= Window.TotalMilliseconds) limit.Times.Dequeue();
+            bool free = limit.Times.Count < limit.Most;
+            if (free) limit.Times.Enqueue(now);
+            else if (!limit.Told) log.LogWarning("Custom maps: more than {Most} {What} in {Minutes} minutes, refusing more for now", limit.Most, what, Window.TotalMinutes);
+            limit.Told = !free;
             return free;
         }
     }
 
     /// <summary>Null when it is too big. Never keeps more than one byte too many, also when the length isn't announced or is a lie.</summary>
-    private static async Task<byte[]?> ReadBody(HttpContext http)
+    private static async Task<byte[]?> ReadBody(HttpContext http, int most)
     {
-        if (http.Request.ContentLength > PhasmapFile.MaxPacked) return null;
+        if (http.Request.ContentLength > most) return null;
         using var body = new MemoryStream();
         var part = new byte[16 * 1024];
-        while (body.Length <= PhasmapFile.MaxPacked)
+        while (body.Length <= most)
         {
-            int most = (int)Math.Min(part.Length, PhasmapFile.MaxPacked + 1 - body.Length);
-            int n = await http.Request.Body.ReadAsync(part.AsMemory(0, most), http.RequestAborted);
+            int next = (int)Math.Min(part.Length, most + 1 - body.Length);
+            int n = await http.Request.Body.ReadAsync(part.AsMemory(0, next), http.RequestAborted);
             if (n == 0) return body.ToArray();
             body.Write(part, 0, n);
         }
@@ -161,6 +235,41 @@ public sealed class MapsModule(MapStore maps, ILogger<MapsModule> log) : IServic
 
 public enum AddResult { Added, Yours, SomebodyElses, NotYours, NameTaken, NameYours, TooManyOfYou, Full, Failed }
 public enum RemoveResult { Removed, NotYours, NotThere, Failed }
+public enum PictureResult { Done, NotYours, NotThere, Full, Failed }
+
+/// <summary>Whether something is a JPEG that players can use, as far as that shows without decoding it.</summary>
+public static class JpegFile
+{
+    public const int MaxSide = 2048;
+
+    /// <returns>For the player; null when it is fine.</returns>
+    public static string? Problem(byte[] file)
+    {
+        const string bad = "This is not a JPEG picture";
+        if (file.Length < 20 || file[0] != 0xFF || file[1] != 0xD8 || file[^2] != 0xFF || file[^1] != 0xD9) return bad;
+        bool sized = false;
+        for (int at = 2; at + 4 <= file.Length;)
+        {
+            if (file[at] != 0xFF) return bad;
+            int kind = file[at + 1];
+            if (kind == 0xFF) { at++; continue; } // filling
+            if (kind is < 0xC0 or 0xD8 or 0xD9 or (>= 0xD0 and <= 0xD7)) return bad; // none of these comes before the picture itself
+            int length = file[at + 2] << 8 | file[at + 3];
+            if (length < 2 || at + 2 + length > file.Length) return bad;
+            if (kind == 0xDA) return sized ? null : bad;
+            if (kind is >= 0xC0 and <= 0xCF and not (0xC4 or 0xC8 or 0xCC))
+            {
+                if (sized || length < 11) return bad;
+                int height = file[at + 5] << 8 | file[at + 6], width = file[at + 7] << 8 | file[at + 8];
+                if (width == 0 || height == 0 || file[at + 9] is not (1 or 3)) return bad;
+                if (width > MaxSide || height > MaxSide) return $"The picture can be at most {MaxSide} x {MaxSide} pixels";
+                sized = true;
+            }
+            at += 2 + length;
+        }
+        return bad;
+    }
+}
 
 /// <summary>The list as it is sent, made once per change.</summary>
 public sealed record MapList(byte[] Json, string ETag);
@@ -170,15 +279,23 @@ public sealed record MapList(byte[] Json, string ETag);
 /// To remove a map as the server's owner: delete its .phasmap. It leaves the list within a few seconds.
 /// A map is in the index before its file appears and until its file is gone. So after a crash a line without a file means
 /// nothing, and a file without a line is a map whose owner isn't known (a damaged index): it stays, but no player can remove it.
+/// The pictures of a map are HASH.cover.TAG.jpg and so on, with the start of their own SHA-256 as TAG: their names say all, so
+/// they are in no index. They go when their map goes. The server's owner can delete one in the same way.
 /// </summary>
 public sealed class MapStore
 {
     public const int MaxPerOwner = 50, MaxMaps = 500;
-    private const string Ending = ".phasmap";
+    /// <summary>Of one picture, and of all pictures together, in bytes.</summary>
+    public const int MaxPicture = 3 * 512 * 1024;
+    public const long MaxPictures = 512L << 20;
+    public static readonly string[] Kinds = ["cover", "loading", "support"];
+    private const string Ending = ".phasmap", PictureEnding = ".jpg";
+    private const int TagLength = 16;
     private const int LookEveryMs = 3000;
     private static readonly JsonSerializerOptions Readable = new(JsonSerializerDefaults.Web) { WriteIndented = true };
 
     private sealed record Entry(string Hash, string Name, string Maker, int Rooms, int Floors, long Size, long Updated, string Owner);
+    private sealed record Picture(string Map, string Kind, string Tag, long Size, DateTime Written);
     private sealed record Index(int Format, List<Entry?>? Maps);
 
     private readonly string _folder, _index;
@@ -187,7 +304,8 @@ public sealed class MapStore
     private readonly SemaphoreSlim _changing = new(1, 1);
     // Both are replaced as a whole, never changed, so they can be read without a lock.
     private volatile Dictionary<string, Entry> _maps = [];
-    private volatile MapList _list = Make([]);
+    private volatile Dictionary<(string map, string kind), Picture> _pictures = [];
+    private volatile MapList _list;
     private bool _loaded, _toldError;
     private long _looked;
 
@@ -196,6 +314,7 @@ public sealed class MapStore
         _log = log;
         _folder = Path.Combine(config.DataDir, "maps");
         _index = Path.Combine(_folder, "index.json");
+        _list = Make(_maps);
         Look();
     }
 
@@ -256,10 +375,12 @@ public sealed class MapStore
             Save(next);
             File.Move(target + ".tmp", target, true);
             _log.LogInformation("Custom map added: {Name} by {Maker} ({Hash})", entry.Name, Maker(entry), entry.Hash[..12]);
+            if (old != null) namesakes.Reverse(); // the pictures of the version it replaces come first
             foreach (Entry gone in namesakes)
             {
                 try
                 {
+                    PassOnPictures(gone.Hash, map.Hash);
                     next = Without(next, gone);
                     _log.LogInformation("Custom map replaced by its new version: {Name} ({Hash})", gone.Name, gone.Hash[..12]);
                 }
@@ -305,6 +426,152 @@ public sealed class MapStore
         }
     }
 
+    // ── Pictures ─────────────────────────────────────────────────────────────
+
+    public string? PictureTag(string hash, string kind)
+    {
+        LookSometimes();
+        return _maps.ContainsKey(hash) ? _pictures.GetValueOrDefault((hash, kind))?.Tag : null;
+    }
+
+    public async Task<byte[]?> ReadPicture(string hash, string kind, string tag)
+    {
+        try
+        {
+            await using var from = new FileStream(PictureFile(hash, kind, tag), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, true);
+            if (from.Length > MaxPicture) return null;
+            var file = new byte[from.Length];
+            await from.ReadExactlyAsync(file);
+            return file;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null; // just removed
+        }
+    }
+
+    /// <summary>Whether this uploader has this map here.</summary>
+    public PictureResult MayChange(string hash, string owner)
+    {
+        LookSometimes();
+        return !_maps.TryGetValue(hash, out Entry? map) ? PictureResult.NotThere : Same(map.Owner, owner) ? PictureResult.Done : PictureResult.NotYours;
+    }
+
+    public Task<PictureResult> SetPicture(string hash, string kind, byte[] jpg, string owner) => ChangePicture(hash, owner, map =>
+    {
+        string tag = TagOf(jpg);
+        Picture? old = _pictures.GetValueOrDefault((hash, kind));
+        if (old?.Tag == tag) return PictureResult.Done;
+        if (_pictures.Values.Sum(p => p.Size) - (old?.Size ?? 0) + jpg.Length > MaxPictures) return PictureResult.Full;
+        string target = PictureFile(hash, kind, tag);
+        WriteTmp(target, jpg);
+        File.Move(target + ".tmp", target, true);
+        ShowPictures(new(_pictures) { [(hash, kind)] = new Picture(hash, kind, tag, jpg.Length, File.GetLastWriteTimeUtc(target)) });
+        if (old != null) DeletePicture(old);
+        _log.LogInformation("Picture of a custom map added: {Name}, {Kind}, {Size} kB", map.Name, kind, jpg.Length / 1024);
+        return PictureResult.Done;
+    });
+
+    public Task<PictureResult> RemovePicture(string hash, string kind, string owner) => ChangePicture(hash, owner, map =>
+    {
+        if (!_pictures.TryGetValue((hash, kind), out Picture? old)) return PictureResult.NotThere;
+        File.Delete(PictureFile(old.Map, old.Kind, old.Tag));
+        var next = new Dictionary<(string, string), Picture>(_pictures);
+        next.Remove((hash, kind));
+        ShowPictures(next);
+        _log.LogInformation("Picture of a custom map removed: {Name}, {Kind}", map.Name, kind);
+        return PictureResult.Done;
+    });
+
+    private async Task<PictureResult> ChangePicture(string hash, string owner, Func<Entry, PictureResult> change)
+    {
+        await _changing.WaitAsync();
+        try
+        {
+            if (!Look()) return PictureResult.Failed;
+            if (!_maps.TryGetValue(hash, out Entry? map)) return PictureResult.NotThere;
+            return Same(map.Owner, owner) ? change(map) : PictureResult.NotYours;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log.LogError("Could not change a picture of a custom map: {Error}", ex.Message);
+            return PictureResult.Failed;
+        }
+        finally
+        {
+            _changing.Release();
+        }
+    }
+
+    /// <summary>A new version keeps the pictures of the old one, except those it has itself.</summary>
+    private void PassOnPictures(string from, string to)
+    {
+        var next = new Dictionary<(string map, string kind), Picture>(_pictures);
+        foreach (string kind in Kinds)
+        {
+            if (!next.TryGetValue((from, kind), out Picture? picture) || next.ContainsKey((to, kind))) continue;
+            try
+            {
+                File.Move(PictureFile(from, kind, picture.Tag), PictureFile(to, kind, picture.Tag), true);
+                next.Remove((from, kind));
+                next[(to, kind)] = picture with { Map = to };
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) // the map is what counts
+            {
+                _log.LogWarning("Could not keep a picture of a custom map: {Error}", ex.Message);
+            }
+        }
+        _pictures = next; // the list is made when the maps are shown
+    }
+
+    /// <summary>What is in the folder. Pictures without a map and older ones of the same kind are deleted.</summary>
+    /// <param name="files">The names of all maps there, also of those that can't be read.</param>
+    private void LookAtPictures(HashSet<string> files)
+    {
+        var found = new Dictionary<(string map, string kind), Picture>();
+        foreach (FileInfo file in new DirectoryInfo(_folder).EnumerateFiles("*" + PictureEnding).OrderByDescending(f => f.LastWriteTimeUtc))
+        {
+            if (PictureOf(file) is not { } picture) continue; // not one of ours
+            if (files.Contains(picture.Map + Ending) && found.TryAdd((picture.Map, picture.Kind), picture)) continue;
+            DeletePicture(picture);
+        }
+        if (found.Count != _pictures.Count || found.Any(p => _pictures.GetValueOrDefault(p.Key)?.Tag != p.Value.Tag)) ShowPictures(found);
+    }
+
+    private static Picture? PictureOf(FileInfo file)
+    {
+        string[] name = file.Name.Split('.');
+        return name.Length == 4 && MapsModule.Hex(name[0]) == name[0] && Kinds.Contains(name[1]) && name[2].Length == TagLength && name[2].All(char.IsAsciiHexDigitUpper)
+            && file.Length <= MaxPicture ? new Picture(name[0], name[1], name[2], file.Length, file.LastWriteTimeUtc) : null;
+    }
+
+    /// <summary>A file that stays behind does no harm: it is tried again at the next look.</summary>
+    private void DeletePicture(Picture picture)
+    {
+        try
+        {
+            File.Delete(PictureFile(picture.Map, picture.Kind, picture.Tag));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log.LogWarning("Could not delete an old picture of a custom map: {Error}", ex.Message);
+        }
+    }
+
+    private void ShowPictures(Dictionary<(string map, string kind), Picture> pictures)
+    {
+        _pictures = pictures;
+        _list = Make(_maps);
+    }
+
+    /// <summary>What players know a picture by: the start of its SHA-256.</summary>
+    public static string TagOf(byte[] jpg) => Convert.ToHexString(SHA256.HashData(jpg))[..TagLength];
+
+    /// <summary>Only for a checked hash and one of <see cref="Kinds"/>.</summary>
+    private string PictureFile(string hash, string kind, string tag) => Path.Combine(_folder, $"{hash}.{kind}.{tag}{PictureEnding}");
+
+    // ── The folder ───────────────────────────────────────────────────────────
+
     /// <summary>Notices files that the server's owner deleted. Not at every request, and never while somebody waits for it.</summary>
     private void LookSometimes()
     {
@@ -343,6 +610,7 @@ public sealed class MapStore
                 Show(next);
                 TrySave(next);
             }
+            LookAtPictures(files);
             _toldError = false;
             return true;
         }
@@ -435,6 +703,8 @@ public sealed class MapStore
     private Dictionary<string, Entry> Without(Dictionary<string, Entry> maps, Entry map)
     {
         File.Delete(FileOf(map.Hash));
+        foreach (Picture picture in Kinds.Select(k => _pictures.GetValueOrDefault((map.Hash, k))).OfType<Picture>()) DeletePicture(picture);
+        _pictures = _pictures.Where(p => p.Key.map != map.Hash).ToDictionary(p => p.Key, p => p.Value);
         var next = new Dictionary<string, Entry>(maps);
         next.Remove(map.Hash);
         TrySave(next);
@@ -474,18 +744,25 @@ public sealed class MapStore
         _list = Make(maps);
     }
 
-    private static MapList Make(Dictionary<string, Entry> maps)
+    private MapList Make(Dictionary<string, Entry> maps)
     {
         byte[] json = Json(maps.Values);
         return new MapList(json, $"\"{Convert.ToHexString(SHA256.HashData(json))[..32]}\""); // of the list itself, so a restart doesn't change it
     }
 
     /// <summary>What players get to see of maps: never who owns them.</summary>
-    private static byte[] Json(IEnumerable<Entry> maps) => JsonSerializer.SerializeToUtf8Bytes(new
+    private byte[] Json(IEnumerable<Entry> maps) => JsonSerializer.SerializeToUtf8Bytes(new
     {
         format = 1,
-        maps = NewestFirst(maps).Select(m => new { hash = m.Hash, name = m.Name, maker = m.Maker, rooms = m.Rooms, floors = m.Floors, size = m.Size, updated = m.Updated })
+        maps = NewestFirst(maps).Select(m => new { hash = m.Hash, name = m.Name, maker = m.Maker, rooms = m.Rooms, floors = m.Floors, size = m.Size, updated = m.Updated, pictures = PicturesOf(m.Hash) })
     });
+
+    /// <summary>Always there, also when it is empty: so the mod knows that this server takes pictures.</summary>
+    private Dictionary<string, string> PicturesOf(string hash)
+    {
+        var pictures = _pictures;
+        return Kinds.Where(k => pictures.ContainsKey((hash, k))).ToDictionary(k => k, k => pictures[(hash, k)].Tag);
+    }
 
     private static IEnumerable<Entry> NewestFirst(IEnumerable<Entry> maps) => maps.OrderByDescending(m => m.Updated).ThenBy(m => m.Hash, StringComparer.Ordinal);
     private static string Maker(Entry map) => map.Maker == "" ? "somebody" : map.Maker;

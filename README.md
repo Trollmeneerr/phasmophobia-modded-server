@@ -1,9 +1,10 @@
-# Phasmophobia Modded Server
+# Phasmophobia Custom Server
 
-Play modded Phasmophobia with your friends on your own server. It runs on a normal PC, which can be your gaming PC.
-You don't need to install anything else.
+Host your own Phasmophobia server, **with mod support**. Play with your friends using
+[Phasmophobia Mods](https://github.com/Trollmeneerr/Phasmophobia-Mods), and share custom maps through the server. It runs on a normal PC,
+which can be your gaming PC. You don't need to install anything else.
 
-**[Windows](#windows)** · **[Linux](#linux)** · **[Let friends join](#let-friends-join)** · **[Problems](#problems)**
+**[Windows](#windows)** · **[Linux](#linux)** · **[Let friends join](#let-friends-join)** · **[Compatibility](#compatibility)** · **[Problems](#problems)**
 
 **[Download the server](../../releases)** and take the newest `Phasmophobia-Modded-Server` zip. It has both the Windows and the Linux program.
 
@@ -89,7 +90,7 @@ For **friends somewhere else**, do this once:
 
 Everyone needs the same game version and the same mods, and has to own the game on Steam.
 
-> Anyone with the invite can join and upload maps, so only give it to people you trust. To keep somebody out, change the
+> Anyone with the invite can join and upload maps with pictures, so only give it to people you trust. To keep somebody out, change the
 > password and send everyone else the new invite.
 
 ### What is protected
@@ -99,6 +100,43 @@ Everyone needs the same game version and the same mods, and has to own the game 
 - An invite looks like `address:16311#password.code`. With the code, the mods know your real server from a fake one. Without
   it, they remember the first server they reach.
 - If you delete `server.pfx`, the code changes and everyone needs a new invite.
+
+## Compatibility
+
+| What | Works |
+|---|---|
+| Game | Phasmophobia **0.21.1.0** on Steam, with the mods. Not without mods |
+| Windows | Yes, 64-bit |
+| Linux | Made for 64-bit Intel and AMD, the ready-made program is not tested yet |
+| Pelican | Yes |
+| Docker | Made for it, not tested yet |
+
+**Which mods go with which server?** These are the versions of the whole package, which the launcher shows.
+
+| Server | Mods 0.9.1 | Mods 0.9.2 |
+|---|---|---|
+| **0.9.3** (not a download yet, [build it yourself](#build-it-yourself)) | Only without a password | Yes |
+| **0.9.2** | Only without a password | Yes |
+| **0.9.1** | Yes | No, the server needs an update |
+
+**What can each server do?**
+
+| | 0.9.1 | 0.9.2 | 0.9.3 |
+|---|---|---|---|
+| Lobbies and matches | Yes | Yes | Yes |
+| Voice chat | Yes | Yes | Yes |
+| Share custom maps | Yes | Yes | Yes |
+| Password, invites, encrypted game and voice | No | Yes | Yes |
+| Pictures of custom maps | No | No | Yes, with Map Maker 0.10.1 or newer |
+
+**Mods**
+
+| Mod | On this server |
+|---|---|
+| Private Server | Everyone needs it: it connects the game to your server |
+| Map Maker | Works. The server keeps the maps, and players get them by themselves |
+| The other mods in Phasmophobia Mods | Work. Everyone needs the same versions |
+| Mods from somebody else | Not tested |
 
 ## Problems
 
@@ -119,8 +157,10 @@ Everyone needs the same game version and the same mods, and has to own the game 
   and restart the server after a change. On Linux, files that start with a dot are hidden: `nano .env` opens it.
 - **Never share `.env` or the `data` folder.** They hold your password and the server's private key.
   [`.env.example`](.env.example) shows what can be in it.
-- **Update:** stop the server and replace only the program. Keep the `data` folder and `.env`: they have your maps,
-  badges and settings.
+- **Update:** stop the server and replace only the program. Keep the `data` folder and `.env`: they have your maps
+  with their pictures, badges and settings.
+- **Pictures of custom maps:** everyone sees them from server 0.9.3 on. A map has at most three, and all pictures together take at
+  most 512 MB. To take a map or a picture off yourself, delete its `.phasmap` or `.jpg` in `data/maps`.
 - **From 0.9.1:** your port and address move from `settings.txt` to `.env` by themselves. There is no password until you fill one
   in behind `SERVER_PASSWORD=`. First let everyone update their mods: older ones can't join a server with a password.
 
@@ -151,4 +191,4 @@ Both programs, for Windows and Linux, are then in the folder `dist`.
 
 ---
 
-Unofficial fan project, not supported by the developers of the game. Use it at your own risk. The mods are a separate download: [Phasmophobia Modded](https://github.com/Trollmeneerr/phasmophobia-modded/releases).
+Unofficial fan project, not supported by the developers of the game. Use it at your own risk. The mods are a separate download: [Phasmophobia Mods](https://github.com/Trollmeneerr/Phasmophobia-Mods/releases).
